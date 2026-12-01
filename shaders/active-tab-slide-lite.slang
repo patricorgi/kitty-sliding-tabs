@@ -6,8 +6,14 @@ import kitty_custom_shader_types;
 static const float CORNER_RADIUS = 24.8;
 // Center the outline on the first and last tab pixels for vertical antialiasing.
 static const float HIGHLIGHT_Y_INSET_PX = 0.5;
-static const float MARGIN_PX = 12.0;
-static const int MARKER_OFFSETS[4] = { 0, 32, 48, 64 };
+// tab_bar.py writes a record of RECORD_CELLS cells ending in the last column
+// of the bar; see RECORD_SIGNATURE there. Geometry comes from that record, so
+// font size, display scale and margins are not hardcoded here.
+static const int RECORD_CELLS = 7;
+// How far in from the right window edge to look for the record, and the
+// largest cell width accepted, both in pixels.
+static const int MAX_SCAN_PX = 256;
+static const int MAX_CELL_WIDTH_PX = 256;
 
 // Match these sRGB values (0–255) to sliding-tabs.conf.
 static const float3 ACTIVE_BACKGROUND = float3(203, 166, 247);
@@ -57,15 +63,25 @@ CornerSamples sample_corners(float row_y, float row_height) {
     return { radius * pow(u, float4(2.14)), step(float4(0.0), distance_from_edge) };
 }
 
+// Composite a layer with straight-alpha color `top` and coverage `top_a` over
+// a straight-alpha layer. Returns straight alpha, as the pipeline expects.
+float4 over(float3 top, float top_a, float3 bottom, float bottom_a) {
+    float a = top_a + bottom_a * (1.0 - top_a);
+    float3 premultiplied = top * top_a + bottom * bottom_a * (1.0 - top_a);
+    return float4(premultiplied / max(a, 0.00001), a);
+}
+
+// background_alpha is the alpha of the translucent default background
+// (background_opacity); the active tab fill is opaque.
 float4 paint_slide(float4 color, float x, CornerSamples corners, float3 background,
-                   float3 highlight, float2 visible, float2 target) {
+                   float background_alpha, float3 highlight, float2 visible, float2 target) {
     bool under_target = x >= target.x && x < target.y;
     float distance_to_side = min(x - visible.x, visible.y - x);
     if (!under_target && distance_to_side < 0.0) return color;
 
     float4 coverage = corners.coverage * saturate(distance_to_side - corners.insets + 0.5);
     float fill = dot(coverage, float4(0.25));
-    float3 new_background = lerp(background, highlight, fill);
+    float4 new_background = over(highlight, fill, background, background_alpha);
 
     // Recover text coverage from the title and index colors and composite it
     // in place over the moving fill. The labels never translate.
@@ -82,82 +98,134 @@ float4 paint_slide(float4 color, float x, CornerSamples corners, float3 backgrou
                 < distance(color.rgb, lerp(original_background, old_title, title_alpha));
     float3 title = lerp(inactive_title, active_title, fill);
     float3 index = lerp(inactive_number, active_number, fill);
-    return float4(lerp(new_background, number ? index : title, number ? number_alpha : title_alpha), color.a);
+    // kitty composites text premultiplied over the translucent background, so
+    // the straight-alpha blend weight is coverage / alpha: scale it back.
+    float text_coverage = (number ? number_alpha : title_alpha) * color.a;
+    return over(number ? index : title, text_coverage, new_background.rgb, new_background.a);
 }
 
 
-float static_corner_coverage(KittyTextures t, float2 pixel, float sample_y, float inset,
-                             float3 background, float3 highlight) {
-    float2 sample_x = t.pos.x / pixel.x + float2(-inset, inset);
-    float3 left = t.backbuffer.Sample(float2(sample_x.x * pixel.x, sample_y)).rgb;
-    float3 right = t.backbuffer.Sample(float2(sample_x.y * pixel.x, sample_y)).rgb;
-    // Kitty can extend the first tab's fill into the window margin.
-    float left_edge = saturate(sample_x.x - MARGIN_PX + 0.5);
-    float right_edge = saturate(1.0 / pixel.x - MARGIN_PX - sample_x.y + 0.5);
-    return min(coverage_of(left, background, highlight) * left_edge,
-               coverage_of(right, background, highlight) * right_edge);
+struct BarRecord {
+    bool valid;
+    float2 visible;    // current highlight left/right edge, px
+    float2 target;     // active tab left/right edge, px
+    float grid_left;   // left edge of the tab bar cell grid, px
+    float row_height;  // tab bar row height, px
+    float start;       // left edge of the record cells, px
+    float right_end;   // right edge of the cell grid, px
+};
+
+BarRecord no_record() {
+    BarRecord r;
+    r.valid = false;
+    r.visible = float2(0.0);
+    r.target = float2(0.0);
+    r.grid_left = 0.0;
+    r.row_height = 0.0;
+    r.start = 0.0;
+    r.right_end = 0.0;
+    return r;
 }
 
-float4 paint_static_corners(float4 color, KittyTextures t, float2 pixel, float sample_y,
-                            CornerSamples corners, float3 background, float3 highlight) {
-    float fill = dot(corners.coverage, float4(0.25));
-    if (fill >= 1.0 && !any(corners.insets > 0.0)) return color;
-    if (distance(color.rgb, highlight) >= 0.035) return color;
-
-    // Shift the native fill's edge along the top scanline. Each bilinear
-    // sample supplies the horizontal coverage for one vertical subsample.
-    if (fill > 0.0 && any(corners.insets > 0.0)) {
-        float furthest = max(corners.insets.x, corners.insets.w);
-        float outer = static_corner_coverage(t, pixel, sample_y, furthest, background, highlight);
-        if (outer < 0.999) {
-            fill = 0.0;
-            for (int i = 0; i < 4; ++i) {
-                if (corners.coverage[i] <= 0.0) continue;
-                fill += corners.insets[i] == furthest ? outer :
-                        static_corner_coverage(t, pixel, sample_y, corners.insets[i], background, highlight);
-            }
-            fill *= 0.25;
+// Find and validate the record. edge_y is the centre of the bar's pixel row
+// next to the central area; dir is +1 when the bar grows upwards (bar at the
+// top of the window) and -1 when it grows downwards (bar at the bottom).
+BarRecord find_record(KittyTexture tex, float2 pixel, float viewport_width, float edge_y, float dir) {
+    // The last record cell holds the cell width. Only blank margin and spare
+    // pixels lie between it and the right window edge.
+    int cell_width = -1;
+    float right_end = 0.0;
+    for (int i = 0; i < MAX_SCAN_PX; ++i) {
+        float x = viewport_width - 0.5 - float(i);
+        if (x < 0.0) break;
+        int value = read_marker(tex, pixel, x, edge_y, 3);
+        if (value >= 0) {
+            cell_width = value;
+            right_end = x + 0.5;
+            break;
         }
     }
-    return float4(lerp(background, color.rgb, fill), color.a);
+    if (cell_width < 2 || cell_width > MAX_CELL_WIDTH_PX) return no_record();
+    float cw = float(cell_width);
+    float start = right_end - float(RECORD_CELLS) * cw;
+    if (start < 0.0) return no_record();
+    // Reject look-alike pixels: the cell must span exactly one cell width
+    // and exactly the published row height.
+    if (read_marker(tex, pixel, right_end - cw + 0.5, edge_y, 3) != cell_width) return no_record();
+    int row_height = read_marker(tex, pixel, right_end - 1.5 * cw, edge_y, 1);
+    if (row_height < 2) return no_record();
+    float probe_x = right_end - 0.5 * cw;
+    float far_y = edge_y + dir * (float(row_height) - 1.0) * pixel.y;
+    if (read_marker(tex, pixel, probe_x, far_y, 3) != cell_width) return no_record();
+    float beyond_y = edge_y + dir * float(row_height) * pixel.y;
+    if (beyond_y > 0.0 && beyond_y < 1.0 && read_marker(tex, pixel, probe_x, beyond_y, 3) == cell_width)
+        return no_record();
+
+    float center = start + 0.5 * cw;
+    int left = read_marker(tex, pixel, center, edge_y, 1);
+    int right = read_marker(tex, pixel, center + cw, edge_y, 2);
+    int target_left = read_marker(tex, pixel, center + 2.0 * cw, edge_y, 3);
+    int target_right = read_marker(tex, pixel, center + 3.0 * cw, edge_y, 2);
+    int grid_left = read_marker(tex, pixel, center + 4.0 * cw, edge_y, 2);
+    if (grid_left < 0 || left < grid_left || right <= left || target_left < grid_left
+        || target_right <= target_left || float(right) > start || float(target_right) > start)
+        return no_record();
+
+    BarRecord r;
+    r.valid = true;
+    r.visible = float2(float(left), float(right));
+    r.target = float2(float(target_left), float(target_right));
+    r.grid_left = float(grid_left);
+    r.row_height = float(row_height);
+    r.start = start;
+    r.right_end = right_end;
+    return r;
 }
 
 public float4 fragment_main(float4 color, KittyTextures t, uniform KittyCustomShaderData d) {
     float2 pixel = 1.0 / float2(d.viewport_size_pixels);
-    float bottom = d.central_area.y + d.central_area.w;
-    float top = 1.0 - MARGIN_PX * pixel.y;
-    if (t.pos.y < bottom || t.pos.y >= top) return color;
+    float viewport_width = float(d.viewport_size_pixels.x);
+    // The tab bar sits either below the central area (tab_bar_edge bottom)
+    // or above it (tab_bar_edge top). With no tab bar the central area is
+    // the whole viewport and nothing below passes this test.
+    bool at_bottom = d.central_area.y > 0.5 * pixel.y;
+    float central_top = d.central_area.y + d.central_area.w;
+    if (at_bottom ? t.pos.y >= d.central_area.y : t.pos.y < central_top) return color;
 
-    float row_height = round((top - bottom) / pixel.y);
-    float cell_width = max(1.0, ceil(row_height * (24.0 / 53.0)));
-    int columns = int(floor((float(d.viewport_size_pixels.x) - 2.0 * MARGIN_PX) / cell_width));
-    float sample_y = (top + bottom) * 0.5;
+    // The bar row touches the central area (inner tab_bar_margin_height 0).
+    float dir = at_bottom ? -1.0 : 1.0;
+    float edge = at_bottom ? d.central_area.y : central_top;
+    float edge_y = edge + dir * 0.5 * pixel.y;
+    BarRecord bar = find_record(t.backbuffer, pixel, viewport_width, edge_y, dir);
+    // No record (crowded bar, inner margin set): keep kitty's own square
+    // highlight rather than guessing the tab edges from pixels.
+    if (!bar.valid) return color;
+
+    // Distance from the central area in pixels; beyond the row is the outer
+    // margin, which is left alone.
+    float row_y = (t.pos.y - edge) * dir / pixel.y;
+    if (row_y >= bar.row_height) return color;
+
+    // Blank bar background has the effective background_opacity: read it
+    // from the right margin, or from the outer margin when there is none.
+    float background_alpha = 1.0;
+    if (bar.right_end <= viewport_width - 1.0) {
+        background_alpha = t.backbuffer.Sample(float2(1.0 - 0.5 * pixel.x, edge_y)).a;
+    } else {
+        float outer = (at_bottom ? d.central_area.y : 1.0 - central_top) / pixel.y - bar.row_height;
+        if (outer >= 1.0)
+            background_alpha = t.backbuffer.Sample(
+                float2(0.5, edge + dir * (bar.row_height + 0.5 * outer) * pixel.y)).a;
+    }
+    background_alpha = saturate(background_alpha);
+
     float x = t.pos.x / pixel.x;
     float3 background = d.background.rgb;
-    if (x < MARGIN_PX || x >= float(d.viewport_size_pixels.x) - MARGIN_PX)
-        return float4(background, color.a);
+    // Margins, spare pixels and the record cells show plain background; kitty
+    // can also extend the first tab's fill into the left margin.
+    if (x < bar.grid_left || x >= bar.start) return float4(background, background_alpha);
 
-    CornerSamples corners = sample_corners((top - t.pos.y) / pixel.y, row_height);
-    float3 highlight = linear_rgb(ACTIVE_BACKGROUND);
-
-    // The Python renderer supplies one small record in four unused cells.
-    // Erase those cells from the final frame after reading the coordinates.
-    for (int i = 0; i < 4; ++i) {
-        int column = columns - 4 - MARKER_OFFSETS[i];
-        if (column < 0) continue;
-        float start = MARGIN_PX + float(column) * cell_width;
-        float marker_x = start + 0.5 * cell_width;
-        int left = read_marker(t.backbuffer, pixel, marker_x, sample_y, 1);
-        if (left < int(MARGIN_PX)) continue;
-        int right = read_marker(t.backbuffer, pixel, marker_x + cell_width, sample_y, 2);
-        int target_left = read_marker(t.backbuffer, pixel, marker_x + 2.0 * cell_width, sample_y, 3);
-        int target_right = read_marker(t.backbuffer, pixel, marker_x + 3.0 * cell_width, sample_y, 2);
-        if (right <= left || target_left < int(MARGIN_PX) || target_right <= target_left
-            || float(right) > start || float(target_right) > start) continue;
-        if (x >= start && x < start + 4.0 * cell_width)
-            return float4(background, color.a);
-        return paint_slide(color, x, corners, background, highlight,
-                           float2(float(left), float(right)), float2(float(target_left), float(target_right)));
-    }
-    return paint_static_corners(color, t, pixel, top - 0.5 * pixel.y, corners, background, highlight);
+    CornerSamples corners = sample_corners(row_y, bar.row_height);
+    return paint_slide(color, x, corners, background, background_alpha, linear_rgb(ACTIVE_BACKGROUND),
+                       bar.visible, bar.target);
 }
